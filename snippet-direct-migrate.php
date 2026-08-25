@@ -76,7 +76,14 @@ function shs_direct_migrate_page() {
 
     foreach ( $options as $row ) {
         $id      = preg_replace( '/^rhs_snippet-/', '', $row->option_name );
-        $content = $row->option_value; // Raw from the DB. No unslashing/escaping applied anywhere.
+        $content = $row->option_value; // Raw from the DB, genuinely un-slashed.
+
+        // update_post_meta()/add_post_meta() ALWAYS call wp_unslash() internally on the
+        // value (they assume it's coming straight from $_POST, which WordPress auto-slashes
+        // on the way in). Since $content here is raw - never slashed - we add exactly one
+        // level of slashing with wp_slash() so that internal wp_unslash() cancels it back
+        // out to the original value instead of eating a real backslash (e.g. \d -> d).
+        $content_for_meta = wp_slash( $content );
 
         $existing = get_page_by_title( $id, OBJECT, 'html_snippet' );
 
@@ -87,7 +94,7 @@ function shs_direct_migrate_page() {
         }
 
         if ( $existing && $overwrite ) {
-            update_post_meta( $existing->ID, '_shs_raw_content', $content );
+            update_post_meta( $existing->ID, '_shs_raw_content', $content_for_meta );
             $updated++;
             $report[] = "UPDATED: $id (" . strlen( $content ) . ' bytes, ' . substr_count( $content, '\\' ) . ' backslashes)';
             continue;
@@ -104,7 +111,7 @@ function shs_direct_migrate_page() {
         ) );
 
         if ( $post_id && ! is_wp_error( $post_id ) ) {
-            update_post_meta( $post_id, '_shs_raw_content', $content );
+            update_post_meta( $post_id, '_shs_raw_content', $content_for_meta );
             $created++;
             $report[] = "CREATED: $id (" . strlen( $content ) . ' bytes, ' . substr_count( $content, '\\' ) . ' backslashes)';
         } else {
