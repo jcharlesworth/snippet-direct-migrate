@@ -78,13 +78,6 @@ function shs_direct_migrate_page() {
         $id      = preg_replace( '/^rhs_snippet-/', '', $row->option_name );
         $content = $row->option_value; // Raw from the DB, genuinely un-slashed.
 
-        // update_post_meta()/add_post_meta() ALWAYS call wp_unslash() internally on the
-        // value (they assume it's coming straight from $_POST, which WordPress auto-slashes
-        // on the way in). Since $content here is raw - never slashed - we add exactly one
-        // level of slashing with wp_slash() so that internal wp_unslash() cancels it back
-        // out to the original value instead of eating a real backslash (e.g. \d -> d).
-        $content_for_meta = wp_slash( $content );
-
         $existing = get_page_by_title( $id, OBJECT, 'html_snippet' );
 
         if ( $existing && ! $overwrite ) {
@@ -93,29 +86,48 @@ function shs_direct_migrate_page() {
             continue;
         }
 
-        if ( $existing && $overwrite ) {
-            update_post_meta( $existing->ID, '_shs_raw_content', $content_for_meta );
-            $updated++;
-            $report[] = "UPDATED: $id (" . strlen( $content ) . ' bytes, ' . substr_count( $content, '\\' ) . ' backslashes)';
-            continue;
+        if ( $existing ) {
+            $post_id = $existing->ID;
+        } else {
+            // Insert via wp_insert_post for the post shell only (title, type, status).
+            // The actual content never passes through wp_insert_post, so its internal
+            // unslashing can't touch it either.
+            $post_id = wp_insert_post( array(
+                'post_type'   => 'html_snippet',
+                'post_title'  => $id,
+                'post_status' => 'publish',
+            ) );
+
+            if ( ! $post_id || is_wp_error( $post_id ) ) {
+                $report[] = "FAILED: $id";
+                continue;
+            }
         }
 
-        // Insert with an empty title first, then set post_title via a direct $wpdb update
-        // to avoid wp_insert_post's own wp_unslash() pass on the title field touching content
-        // stored separately as meta (title itself rarely has backslashes, but this keeps
-        // the two fully decoupled).
-        $post_id = wp_insert_post( array(
-            'post_type'   => 'html_snippet',
-            'post_title'  => $id,
-            'post_status' => 'publish',
-        ) );
+        // Write the raw content directly to wp_postmeta with $wpdb, completely bypassing
+        // update_post_meta()/add_post_meta(). Something on this site - independent of
+        // WordPress core's own wp_unslash() - is stripping backslashes when content passes
+        // through those functions (confirmed: even compensating with wp_slash() first still
+        // resulted in the backslash being gone). Writing directly to the table sidesteps
+        // every hook/filter attached to the meta API, so nothing can intercept this value.
+        $wpdb->delete( $wpdb->postmeta, array( 'post_id' => $post_id, 'meta_key' => '_shs_raw_content' ) );
+        $wpdb->insert(
+            $wpdb->postmeta,
+            array(
+                'post_id'    => $post_id,
+                'meta_key'   => '_shs_raw_content',
+                'meta_value' => $content,
+            ),
+            array( '%d', '%s', '%s' )
+        );
+        wp_cache_delete( $post_id, 'post_meta' ); // Clear the object cache for this post's meta.
 
-        if ( $post_id && ! is_wp_error( $post_id ) ) {
-            update_post_meta( $post_id, '_shs_raw_content', $content_for_meta );
+        if ( $existing ) {
+            $updated++;
+            $report[] = "UPDATED: $id (" . strlen( $content ) . ' bytes, ' . substr_count( $content, '\\' ) . ' backslashes)';
+        } else {
             $created++;
             $report[] = "CREATED: $id (" . strlen( $content ) . ' bytes, ' . substr_count( $content, '\\' ) . ' backslashes)';
-        } else {
-            $report[] = "FAILED: $id";
         }
     }
 
